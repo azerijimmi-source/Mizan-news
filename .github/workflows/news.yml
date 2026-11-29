@@ -1,21 +1,42 @@
+
 name: Mizan News
 
 on:
+  schedule:
+    - cron: '0 * * * *'
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
+
+concurrency:
+  group: mizan-news
+  cancel-in-progress: false
 
 jobs:
-  telegram-test:
+  news-monitoring:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 15
 
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v5
 
-      - name: Telegram test
+      - name: Run Mizan News
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python3 main.py
+
+      - name: Save news history
+        if: always()
+        run: |
+          git config user.name "Mizan News Bot"
+          git config user.email "mizan-bot@users.noreply.github.com"
+          if [ -f sent_news.json ]; then
+            git add sent_news.json
+            if ! git diff --cached --quiet; then
+              git commit -m "Update news history"
+              git push
+            fi
+          fi
