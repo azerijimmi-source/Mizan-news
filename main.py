@@ -7,8 +7,10 @@ import xml.etree.ElementTree as ET
 import hashlib
 import re
 import html
-from collections import Counter
+import time
 from pathlib import Path
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 
@@ -17,155 +19,240 @@ CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
 
 BAKU = timezone(timedelta(hours=4))
 NOW = datetime.now(BAKU)
-LATEST_END = NOW.replace(minute=0, second=0, microsecond=0)
+END = NOW.replace(minute=0, second=0, microsecond=0)
+START = END - timedelta(hours=24)
 
 STATE = Path("sent_news.json")
-CHECKPOINT = "_last_completed_hour"
+CACHE = Path("translation_cache.json")
 
-try:
-    old = json.loads(STATE.read_text(encoding="utf-8"))
-except FileNotFoundError:
-    old = {}
-
-if isinstance(old, list):
-    old = {key: NOW.isoformat() for key in old}
-
-last = old.pop(CHECKPOINT, None)
-
-sent = {}
-for key, value in old.items():
+def load_json(path, default):
     try:
-        if datetime.fromisoformat(value) >= NOW - timedelta(days=7):
-            sent[key] = value
-    except (ValueError, TypeError):
-        continue
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError):
+        return default
 
-START = (
-    datetime.fromisoformat(last).astimezone(BAKU)
-    if last else LATEST_END - timedelta(hours=1)
-)
+sent = load_json(STATE, {})
+translations = load_json(CACHE, {})
 
-END = min(LATEST_END, START + timedelta(hours=24))
+if isinstance(sent, list):
+    sent = {key: NOW.isoformat() for key in sent}
 
-SOURCES = {
-    "🇦🇿 Azərbaycan": [
-        ("Dövlət qərarları", "Azərbaycan prezident sərəncam fərman"),
-        ("İqtisadiyyat", "Azərbaycan iqtisadiyyat bank manat"),
-        ("Tikinti", "Azərbaycan tikinti tender investisiya"),
-        ("Qarabağ", "Qarabağ bərpa tikinti"),
-        ("Təhlükəsizlik", "Azərbaycan müdafiə təhlükəsizlik"),
-        ("Enerji", "Azərbaycan neft qaz"),
-        ("Rəsmi xəbərlər", "site:president.az OR site:cabmin.gov.az"),
-        ("Maliyyə", "site:cbar.az OR site:economy.gov.az")
-    ],
-    "🌍 Dünya": [
-        ("Geosiyasət", "geopolitics diplomacy security"),
-        ("Enerji", "oil gas energy"),
-        ("İqtisadiyyat", "global economy central bank"),
-        ("Təhlükəsizlik", "ceasefire sanctions conflict"),
-        ("Beynəlxalq xəbərlər", "site:reuters.com OR site:apnews.com"),
-        ("Beynəlxalq iqtisadiyyat", "site:imf.org OR site:worldbank.org")
-    ]
-}
+if not isinstance(sent, dict):
+    sent = {}
 
-TRUSTED = {
-    "president.az", "cabmin.gov.az",
-    "cbar.az", "economy.gov.az",
-    "mod.gov.az", "azertag.az",
-    "apa.az", "report.az", "trend.az",
-    "reuters.com", "apnews.com",
-    "bbc.com", "bbc.co.uk",
-    "un.org", "imf.org", "worldbank.org",
-    "ec.europa.eu", "opec.org", "iea.org",
-    "stat.gov.az", "taxes.gov.az",
-    "socar.az", "minenergy.gov.az",
-    "prokurorluq.gov.az", "meclis.gov.az"
-}
+if not isinstance(translations, dict):
+    translations = {}
 
-KEYWORDS = [
-    "prezident", "sərəncam", "fərman",
-    "nazir", "təyinat", "qanun", "qərar",
-    "istintaq", "bank", "manat", "neft",
-    "qaz", "tender", "tikinti", "investisiya",
-    "qarabağ", "zəngəzur", "təhlükəsizlik",
-    "müqavilə", "büdcə", "müdafiə",
-    "inflyasiya", "faiz", "mərkəzi bank",
-    "sanksiya", "atəşkəs", "ixrac", "idxal",
-    "sanction", "ceasefire", "minister",
-    "president", "central bank", "oil",
-    "gas", "investment", "security",
-    "agreement", "economy", "inflation",
-    "interest rate", "government",
-    "defence", "defense", "diplomacy",
-    "trade", "tariff", "currency"
-]
+if not sent:
+    START = END - timedelta(hours=1)
 
-stats = Counter()
-candidates = []
-
-def save_state(checkpoint):
-    data = dict(sent)
-    data[CHECKPOINT] = checkpoint
-    temp = STATE.with_suffix(".tmp")
+def save_json(path, data):
+    temp = path.with_suffix(".tmp")
     temp.write_text(
-        json.dumps(data, ensure_ascii=False, indent=2),
+        json.dumps(data, ensure_ascii=False),
         encoding="utf-8"
     )
-    temp.replace(STATE)
+    temp.replace(path)
 
-def trusted(url):
-    host = urllib.parse.urlparse(url).hostname or ""
-    return any(
-        host == domain or host.endswith("." + domain)
-        for domain in TRUSTED
-    )
+def digest(value):
+    return hashlib.sha256(
+        value.encode("utf-8")
+    ).hexdigest()
 
-def news_hash(value):
-    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+GROUPS = [
+    ("🇦🇿 Azərbaycan", "az", "AZ", """
+        president.az cabmin.gov.az cbar.az
+        economy.gov.az mod.gov.az azertag.az
+        apa.az report.az trend.az
+        stat.gov.az taxes.gov.az minenergy.gov.az
+    """),
+    ("🇺🇸 ABŞ", "en", "US", """
+        apnews.com bloomberg.com cnn.com
+        cnbc.com nytimes.com wsj.com
+        washingtonpost.com
+    """),
+    ("🇬🇧 Böyük Britaniya", "en", "GB", """
+        reuters.com bbc.com bbc.co.uk
+        ft.com theguardian.com sky.com
+    """),
+    ("🇫🇷 Fransa", "fr", "FR", """
+        afp.com france24.com lemonde.fr rfi.fr
+    """),
+    ("🇩🇪 Almaniya", "de", "DE", """
+        dpa.com dw.com spiegel.de tagesschau.de
+    """),
+    ("🇹🇷 Türkiyə", "tr", "TR", """
+        aa.com.tr trthaber.com dha.com.tr ntv.com.tr
+    """),
+    ("🇷🇺 Rusiya", "ru", "RU", """
+        tass.ru interfax.ru rbc.ru
+        ria.ru kommersant.ru
+    """),
+    ("🇨🇳 Çin", "en", "US", """
+        news.cn xinhuanet.com cgtn.com scmp.com
+    """),
+    ("🇮🇷 İran", "en", "US", """
+        irna.ir isna.ir tasnimnews.com
+        mehrnews.com presstv.ir
+    """),
+    ("🌍 Yaxın Şərq", "en", "US", """
+        aljazeera.com alarabiya.net
+        qna.org.qa spa.gov.sa wam.ae
+        thenationalnews.com
+        timesofisrael.com haaretz.com
+    """),
+    ("🌏 Asiya", "en", "US", """
+        kyodonews.net nhk.or.jp
+        asia.nikkei.com yna.co.kr
+        aninews.in thehindu.com ptinews.com
+    """),
+    ("🇪🇺 Avropa", "en", "GB", """
+        euronews.com politico.eu
+        ansa.it efe.com elpais.com
+    """),
+    ("🌐 Beynəlxalq təşkilatlar", "en", "US", """
+        un.org imf.org worldbank.org
+        ec.europa.eu opec.org iea.org nato.int
+    """)
+]
 
-def send(message, link):
-    url = f"https://api.telegram.org/bot{TOKEN}/sendMessage"
+TOPICS = {
+    "Dövlət və siyasət": """
+        prezident sərəncam fərman nazir
+        təyinat qanun qərar parlament
+        president minister government
+        parliament election decree
+        президент правительство министр
+        указ закон seçim hükümet bakan
+        gouvernement ministre président
+        regierung minister gesetz
+    """,
+    "İqtisadiyyat və maliyyə": """
+        iqtisadiyyat bank manat büdcə
+        inflyasiya valyuta investisiya
+        economy inflation bank currency
+        investment tariff budget rates
+        экономика банк рубль инфляция
+        инвестиции бюджет faiz ekonomi
+        yatırım économie banque
+        wirtschaft inflation
+    """,
+    "Enerji": """
+        neft qaz enerji socar
+        oil gas energy opec lng
+        нефть газ энергетика
+        petrol doğalgaz enerji
+        pétrole énergie gaz öl energie
+    """,
+    "Tikinti və infrastruktur": """
+        tikinti tender infrastruktur
+        qarabağ bərpa zəngəzur
+        construction infrastructure
+        railway airport highway
+        строительство инфраструктура
+        inşaat ihale altyapı
+        bâtiment infrastruktur bau
+    """,
+    "Geosiyasət və təhlükəsizlik": """
+        təhlükəsizlik müdafiə istintaq
+        müharibə sülh müqavilə
+        security defence defense
+        ceasefire sanctions conflict
+        military diplomacy agreement
+        санкции безопасность война
+        перемирие оборона
+        güvenlik savunma ateşkes
+        sécurité défense sanctions
+        sicherheit verteidigung
+    """
+}
 
-    data = json.dumps({
-        "chat_id": CHAT_ID,
-        "text": message,
-        "parse_mode": "HTML",
-        "link_preview_options": {"is_disabled": True},
-        "reply_markup": {
-            "inline_keyboard": [[{
-                "text": "📰 Xəbəri oxu",
-                "url": link
-            }]]
-        }
-    }).encode("utf-8")
+TOPICS = {
+    key: value.split()
+    for key, value in TOPICS.items()
+}
 
-    request = urllib.request.Request(
-        url,
-        data=data,
-        headers={"Content-Type": "application/json"}
+STATE_LINKED = set("""
+    president.az cabmin.gov.az cbar.az
+    economy.gov.az mod.gov.az azertag.az
+    stat.gov.az taxes.gov.az minenergy.gov.az
+    tass.ru ria.ru news.cn xinhuanet.com
+    cgtn.com irna.ir presstv.ir
+    aa.com.tr trthaber.com
+    qna.org.qa spa.gov.sa wam.ae
+""".split())
+
+def classify(title):
+    text = title.casefold()
+
+    scores = {
+        category: sum(
+            bool(re.search(
+                r"(?<!\w)" + re.escape(word.casefold()),
+                text
+            ))
+            for word in words
+        )
+        for category, words in TOPICS.items()
+    }
+
+    category = max(scores, key=scores.get)
+    return category, scores[category]
+
+def translate_az(text):
+    key = digest("az:" + text)
+
+    if key in translations:
+        return translations[key], True
+
+    params = urllib.parse.urlencode({
+        "client": "gtx",
+        "sl": "auto",
+        "tl": "az",
+        "dt": "t",
+        "q": text
+    })
+
+    url = (
+        "https://translate.googleapis.com/"
+        "translate_a/single?" + params
     )
 
     try:
-        with urllib.request.urlopen(request, timeout=30) as response:
+        request = urllib.request.Request(
+            url,
+            headers={"User-Agent": "Mozilla/5.0"}
+        )
+
+        with urllib.request.urlopen(
+            request, timeout=10
+        ) as response:
             result = json.load(response)
+
+        translated = "".join(
+            part[0]
+            for part in result[0]
+            if part and part[0]
+        ).strip()
+
+        if translated:
+            translations[key] = translated
+            save_json(CACHE, translations)
+            return translated, True
+
     except Exception as error:
-        raise RuntimeError(
-            f"Telegram delivery error: {type(error).__name__}"
-        ) from None
+        print("Translation error:", type(error).__name__)
 
-    if not result.get("ok"):
-        raise RuntimeError("Telegram delivery failed")
+    return text, False
 
-def get_news(query, region):
-    language = "az" if region == "AZ" else "en"
-
-    days = max(1, (NOW - START).days + 1)
+def fetch_source(task):
+    region, language, country, domain = task
 
     params = urllib.parse.urlencode({
-        "q": query + f" when:{days}d",
+        "q": f"site:{domain} when:2d",
         "hl": language,
-        "gl": region,
-        "ceid": region + ":" + language
+        "gl": country,
+        "ceid": f"{country}:{language}"
     })
 
     url = "https://news.google.com/rss/search?" + params
@@ -175,182 +262,256 @@ def get_news(query, region):
         headers={"User-Agent": "Mozilla/5.0"}
     )
 
-    with urllib.request.urlopen(request, timeout=25) as response:
-        root = ET.fromstring(response.read())
+    try:
+        with urllib.request.urlopen(
+            request, timeout=15
+        ) as response:
+            root = ET.fromstring(response.read())
 
-    return root.findall("./channel/item")
-
-print("MIZAN NEWS 3.1")
-print(f"Actual start: {NOW}")
-print(f"Monitoring: {START} - {END}")
-
-if START >= END:
-    print("No pending completed hours.")
-    raise SystemExit(0)
-
-for section, sources in SOURCES.items():
-
-    region = "AZ" if section.startswith("🇦🇿") else "US"
-
-    for category, query in sources:
-
-        stats["queries"] += 1
-
-        try:
-            items = get_news(query, region)
-            stats["successful_queries"] += 1
-        except Exception as error:
-            stats["source_errors"] += 1
-            print(category, type(error).__name__)
-            continue
-
-        stats["received"] += len(items)
-        print(f"{section} | {category}: {len(items)} items")
+        items = root.findall("./channel/item")
+        result = []
 
         for item in items:
-
             title = item.findtext("title", "").strip()
             link = item.findtext("link", "").strip()
-            source_node = item.find("source")
+            node = item.find("source")
+
+            if node is None:
+                continue
+
+            source = (node.text or domain).strip()
+
+            host = (
+                urllib.parse.urlparse(
+                    node.get("url", "")
+                ).hostname or ""
+            ).lower()
+
+            if not (
+                host == domain
+                or host.endswith("." + domain)
+            ):
+                continue
 
             try:
                 published = parsedate_to_datetime(
                     item.findtext("pubDate", "")
                 )
+
                 if published.tzinfo is None:
-                    raise ValueError("Missing timezone")
+                    continue
+
                 published = published.astimezone(BAKU)
+
             except Exception:
-                stats["invalid_date"] += 1
                 continue
 
             if not START <= published < END:
-                stats["outside_interval"] += 1
-                continue
-
-            stats["inside_interval"] += 1
-
-            if source_node is None:
-                stats["untrusted"] += 1
-                continue
-
-            source = source_node.text or ""
-            source_url = source_node.get("url", "")
-
-            if not trusted(source_url):
-                stats["untrusted"] += 1
                 continue
 
             if not title or not link.startswith("https://"):
-                stats["invalid_item"] += 1
                 continue
 
-            if title.endswith(" - " + source):
-                title = title[:-(len(source) + 3)]
+            suffix = " - " + source
 
-            score = sum(
-                word in title.lower()
-                for word in KEYWORDS
-            )
+            if title.endswith(suffix):
+                title = title[:-len(suffix)]
+
+            category, score = classify(title)
 
             if score == 0:
-                stats["irrelevant"] += 1
                 continue
 
             normalized = re.sub(
-                r"\W+", " ", title.lower()
+                r"\W+", " ", title.casefold()
             ).strip()
 
-            title_id = news_hash(normalized)
-            link_id = news_hash(link)
+            title_id = digest(normalized)
+            link_id = digest(link)
 
             if title_id in sent or link_id in sent:
-                stats["duplicates"] += 1
                 continue
 
-            candidates.append({
-                "section": section,
-                "category": category,
+            result.append({
+                "region": region,
+                "language": language,
+                "domain": domain,
+                "source": source,
                 "title": title,
                 "link": link,
-                "source": source,
                 "published": published,
+                "category": category,
                 "score": score,
                 "title_id": title_id,
                 "link_id": link_id
             })
 
-stats["candidates"] = len(candidates)
+        print(
+            f"{domain}: RSS={len(items)}, "
+            f"candidates={len(result)}"
+        )
+
+        return result, 0
+
+    except Exception as error:
+        print(f"{domain}: {type(error).__name__}")
+        return [], 1
+
+def send(item):
+    original = item["title"]
+
+    if item["language"] == "az":
+        translated = original
+        translation_status = ""
+    else:
+        translated, success = translate_az(original)
+
+        translation_status = (
+            "🌐 Azərbaycan dilinə avtomatik tərcümə."
+            if success else
+            "⚠️ Tərcümə alınmadı. Orijinal başlıq."
+        )
+
+    title = html.escape(translated)
+    source = html.escape(item["source"])
+    region = html.escape(item["region"])
+    category = html.escape(item["category"])
+    published = item["published"]
+
+    section = (
+        "🇦🇿 Azərbaycan"
+        if item["region"].startswith("🇦🇿")
+        else "🌍 Dünya"
+    )
+
+    status = (
+        "Rəsmi və ya dövlətə bağlı mənbənin məlumatı."
+        if item["domain"] in STATE_LINKED
+        else "Mənbənin dərc etdiyi məlumat."
+    )
+
+    message = (
+        "🔵 <b>MİZAN NEWS 4.1</b>\n\n"
+        f"{section}\n"
+        f"📍 {region}\n"
+        f"📌 {category}\n\n"
+        f"<b>{title}</b>\n\n"
+    )
+
+    if translated != original:
+        message += (
+            f"<i>Orijinal: "
+            f"{html.escape(original)}</i>\n\n"
+        )
+
+    message += (
+        f"🕒 {published:%d.%m.%Y %H:%M} Bakı vaxtı\n"
+        f"📰 {source}\n\n"
+        f"Status: {status}\n"
+        "Müstəqil təsdiq aparılmayıb.\n"
+        "Vaxt: RSS məlumatına əsasən."
+    )
+
+    if translation_status:
+        message += "\n" + translation_status
+
+    if published < END - timedelta(hours=1):
+        message += "\n⏳ Gecikmiş xəbər monitorinqi."
+
+    data = json.dumps({
+        "chat_id": CHAT_ID,
+        "text": message,
+        "parse_mode": "HTML",
+        "link_preview_options": {
+            "is_disabled": True
+        },
+        "reply_markup": {
+            "inline_keyboard": [[{
+                "text": "📰 Mənbədə oxu",
+                "url": item["link"]
+            }]]
+        }
+    }).encode("utf-8")
+
+    request = urllib.request.Request(
+        f"https://api.telegram.org/bot{TOKEN}/sendMessage",
+        data=data,
+        headers={"Content-Type": "application/json"}
+    )
+
+    with urllib.request.urlopen(
+        request, timeout=30
+    ) as response:
+        result = json.load(response)
+
+    if not result.get("ok"):
+        raise RuntimeError("Telegram delivery failed")
+
+tasks = [
+    (region, language, country, domain)
+    for region, language, country, domains in GROUPS
+    for domain in domains.split()
+]
+
+print(f"Monitoring: {START} - {END}")
+print(f"Sources: {len(tasks)}")
+
+candidates = []
+errors = 0
+
+with ThreadPoolExecutor(max_workers=6) as executor:
+    for items, error in executor.map(fetch_source, tasks):
+        candidates.extend(items)
+        errors += error
 
 candidates.sort(
-    key=lambda x: (x["score"], x["published"]),
+    key=lambda item: (
+        item["published"] >= END - timedelta(hours=1),
+        item["score"],
+        item["published"]
+    ),
     reverse=True
 )
 
-try:
-    for item in candidates:
+delivered = 0
+source_counts = Counter()
 
-        if item["title_id"] in sent or item["link_id"] in sent:
-            stats["duplicates"] += 1
-            continue
+for item in candidates:
 
-        title = html.escape(item["title"])
-        source = html.escape(item["source"])
-        published = item["published"]
+    if item["title_id"] in sent:
+        continue
 
-        message = (
-            "🔵 <b>MİZAN NEWS 3.1</b>\n\n"
-            f"{item['section']}\n"
-            f"📌 {item['category']}\n\n"
-            f"<b>{title}</b>\n\n"
-            f"🕒 {published:%d.%m.%Y %H:%M} Bakı vaxtı\n"
-            f"📰 {source}\n\n"
-            "Status: RSS mənbəsində dərc edilib. "
-            "Müstəqil təsdiqlənməyib."
-        )
+    if item["link_id"] in sent:
+        continue
 
-        send(message, item["link"])
+    if source_counts[item["domain"]] >= 3:
+        continue
 
-        sent[item["title_id"]] = NOW.isoformat()
-        sent[item["link_id"]] = NOW.isoformat()
+    if delivered >= 30:
+        break
 
-        save_state(START.isoformat())
-        stats["delivered"] += 1
+    send(item)
 
-except Exception:
-    stats["delivery_errors"] += 1
-    raise
+    sent[item["title_id"]] = NOW.isoformat()
+    sent[item["link_id"]] = NOW.isoformat()
 
-finally:
-    print("\n===== MIZAN NEWS DIAGNOSTICS =====")
+    save_json(STATE, sent)
 
-    labels = {
-        "queries": "Total queries",
-        "successful_queries": "Successful queries",
-        "received": "Received items",
-        "inside_interval": "Inside time interval",
-        "outside_interval": "Outside time interval",
-        "invalid_date": "Invalid publication date",
-        "untrusted": "Rejected source",
-        "invalid_item": "Invalid news item",
-        "irrelevant": "Keyword filter rejection",
-        "duplicates": "Duplicate news",
-        "candidates": "Selected candidates",
-        "delivered": "Delivered to Telegram",
-        "source_errors": "Source errors",
-        "delivery_errors": "Delivery errors"
-    }
+    delivered += 1
+    source_counts[item["domain"]] += 1
 
-    for key, label in labels.items():
-        print(f"{label}: {stats[key]}")
+    time.sleep(1.2)
 
-    print("==================================")
+save_json(STATE, sent)
+save_json(CACHE, translations)
 
-if stats["source_errors"]:
-    save_state(START.isoformat())
-    raise RuntimeError("Incomplete source coverage")
+print(f"Candidates: {len(candidates)}")
+print(f"Delivered: {delivered}")
+print(f"Source errors: {errors}")
+print(f"Delivery by source: {dict(source_counts)}")
+print(f"Translation cache: {len(translations)}")
 
-save_state(END.isoformat())
+if errors == len(tasks):
+    raise RuntimeError("All news queries failed")
 
-print(f"Checkpoint saved: {END}")
-print("Mizan News 3.1 monitoring completed.")
+print("Mizan News 4.1 monitoring completed.")
